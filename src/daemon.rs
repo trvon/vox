@@ -156,27 +156,22 @@ pub fn resolve_port(cli_port: Option<u16>) -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
-/// Start the HTTP daemon.
-pub async fn start(tts: TtsEngine, stt: SttEngine, config: Config, port: u16) -> eyre::Result<()> {
+/// Build the `/mcp` HTTP router with origin validation enabled so browser pages
+/// cannot drive the local microphone/speaker daemon via DNS-rebinding or CSRF.
+pub(crate) fn build_mcp_router<S, F>(
+    factory: F,
+    ct: tokio_util::sync::CancellationToken,
+) -> axum::Router
+where
+    S: rmcp::ServerHandler + Send + 'static,
+    F: Fn() -> std::io::Result<S> + Send + Sync + 'static,
+{
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     };
 
-    let tts = Arc::new(Mutex::new(tts));
-    let stt = Arc::new(Mutex::new(stt));
-    let config = config.into_shared();
-    let _watcher = config::start_config_watcher(config.clone());
-
-    let ct = tokio_util::sync::CancellationToken::new();
-    let runtime = crate::runtime::VoiceRuntime::with_shared(tts, stt, config.clone());
-
     let service = StreamableHttpService::new(
-        {
-            // One runtime for the whole process: sessions are per-connection (or
-            // per-request for stateless clients) but voice state must persist.
-            let runtime = runtime.clone();
-            move || Ok(crate::server::VoiceMcpServer::from_runtime(runtime.clone()))
-        },
+        factory,
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             // Legacy (< 2026-07-28) clients still get sessions; newer clients are stateless.
@@ -187,7 +182,28 @@ pub async fn start(tts: TtsEngine, stt: SttEngine, config: Config, port: u16) ->
             .enforce_origin_validation(),
     );
 
-    let router = axum::Router::new().nest_service("/mcp", service);
+    axum::Router::new().nest_service("/mcp", service)
+}
+
+/// Start the HTTP daemon.
+pub async fn start(tts: TtsEngine, stt: SttEngine, config: Config, port: u16) -> eyre::Result<()> {
+    let tts = Arc::new(Mutex::new(tts));
+    let stt = Arc::new(Mutex::new(stt));
+    let config = config.into_shared();
+    let _watcher = config::start_config_watcher(config.clone());
+
+    let ct = tokio_util::sync::CancellationToken::new();
+    let runtime = crate::runtime::VoiceRuntime::with_shared(tts, stt, config.clone());
+
+    let router = build_mcp_router(
+        {
+            // One runtime for the whole process: sessions are per-connection (or
+            // per-request for stateless clients) but voice state must persist.
+            let runtime = runtime.clone();
+            move || Ok(crate::server::VoiceMcpServer::from_runtime(runtime.clone()))
+        },
+        ct.clone(),
+    );
     let addr = format!("127.0.0.1:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
@@ -356,10 +372,11 @@ mod tests {
         assert!(DaemonState::parse("").is_none());
     }
 
+    static VOX_PORT_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn resolve_port_cli_takes_precedence() {
-        // SAFETY: test runs single-threaded via cargo test -- --test-threads=1
-        // or env var is scoped to this test only
+        let _guard = VOX_PORT_LOCK.lock().unwrap();
         unsafe { env::set_var("VOX_PORT", "9999") };
         assert_eq!(resolve_port(Some(4000)), 4000);
         unsafe { env::remove_var("VOX_PORT") };
@@ -367,6 +384,7 @@ mod tests {
 
     #[test]
     fn resolve_port_env_fallback() {
+        let _guard = VOX_PORT_LOCK.lock().unwrap();
         unsafe { env::set_var("VOX_PORT", "9999") };
         assert_eq!(resolve_port(None), 9999);
         unsafe { env::remove_var("VOX_PORT") };
@@ -374,6 +392,7 @@ mod tests {
 
     #[test]
     fn resolve_port_default() {
+        let _guard = VOX_PORT_LOCK.lock().unwrap();
         unsafe { env::remove_var("VOX_PORT") };
         assert_eq!(resolve_port(None), 3030);
     }
@@ -461,5 +480,104 @@ mod tests {
         let path = pid_file_path();
         assert_eq!(path, tmp.path().join("vox.pid"));
         unsafe { env::remove_var("XDG_RUNTIME_DIR") };
+    }
+
+    #[tokio::test]
+    async fn mcp_http_rejects_disallowed_origin_and_accepts_local_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            recordings_dir: Some(tmp.path().join("recordings")),
+            ..Config::default()
+        }
+        .into_shared();
+        let runtime = crate::runtime::VoiceRuntime::stub(config);
+        let ct = tokio_util::sync::CancellationToken::new();
+        let router = build_mcp_router(
+            {
+                let runtime = runtime.clone();
+                move || Ok(crate::server::VoiceMcpServer::from_runtime(runtime.clone()))
+            },
+            ct.clone(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let url = format!("http://{addr}/mcp");
+        let client = reqwest::Client::new();
+        let init_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0.1.0" }
+            }
+        })
+        .to_string();
+
+        // Browser Origin headers must be rejected with 403 Forbidden (CSRF protection).
+        for origin in ["https://evil.example", "http://localhost:3000"] {
+            let resp = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Origin", origin)
+                .body(init_body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "Origin '{origin}' should be rejected with 403 Forbidden"
+            );
+        }
+
+        // Non-browser local request without Origin succeeds.
+        let ok_resp = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(init_body)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            ok_resp.status().is_success(),
+            "local request without Origin should succeed, got {}",
+            ok_resp.status()
+        );
+        assert!(
+            ok_resp.headers().get("mcp-session-id").is_some(),
+            "initialize should return Mcp-Session-Id header"
+        );
+
+        // End-to-end tool_client call over HTTP against the real MCP server.
+        let res =
+            crate::tool_client::call_tool(Some(&url), "tts_queue_status", serde_json::json!({}))
+                .await
+                .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.result["pending_count"], 0);
+
+        // End-to-end validation error from say propagates cleanly as MCP error.
+        let err = crate::tool_client::call_tool(
+            Some(&url),
+            "say",
+            serde_json::json!({"message": "hi", "voice": "not_a_real_voice"}),
+        )
+        .await
+        .unwrap_err();
+        let cli_err = crate::tool_client::map_error("say", &err);
+        assert!(!cli_err.ok);
+        assert!(cli_err.message.contains("not_a_real_voice"));
+
+        ct.cancel();
+        server_task.abort();
     }
 }

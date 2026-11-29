@@ -324,6 +324,7 @@ impl VoiceMcpServer {
         &self,
         Parameters(params): Parameters<ConverseParams>,
     ) -> Result<CallToolResult, McpError> {
+        validate_speech_params(params.voice.as_deref(), params.speed)?;
         let listen = params
             .wait_for_response
             .then_some((params.silence_timeout_ms, params.min_speech_ms));
@@ -373,6 +374,7 @@ impl VoiceMcpServer {
         &self,
         Parameters(params): Parameters<SayParams>,
     ) -> Result<CallToolResult, McpError> {
+        validate_speech_params(params.voice.as_deref(), params.speed)?;
         let (speech_id, pending_count) = self
             .runtime
             .enqueue_speech(params.message, params.voice, params.speed)
@@ -760,6 +762,15 @@ impl ServerHandler for VoiceMcpServer {
     }
 }
 
+fn validate_speech_params(voice: Option<&str>, speed: f32) -> Result<(), McpError> {
+    if let Some(voice) = voice {
+        crate::tts::resolve_voice_id(voice)
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+    }
+    crate::tts::validate_speed(speed).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+    Ok(())
+}
+
 fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -998,5 +1009,178 @@ mod tests {
         assert!(!params.dry_run);
         assert_eq!(params.speech_secs, Some(15));
         assert_eq!(params.silence_secs, Some(8));
+    }
+
+    fn stub_server() -> (VoiceMcpServer, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            recordings_dir: Some(tmp.path().join("recordings")),
+            ..crate::config::Config::default()
+        }
+        .into_shared();
+        let runtime = VoiceRuntime::stub(config);
+        (VoiceMcpServer::from_runtime(runtime), tmp)
+    }
+
+    fn first_text(res: &CallToolResult) -> &str {
+        res.content[0]
+            .as_text()
+            .expect("expected text content block")
+            .text
+            .as_str()
+    }
+
+    #[tokio::test]
+    async fn say_and_enqueue_say_reject_invalid_voice_synchronously() {
+        let (server, _tmp) = stub_server();
+
+        let err = server
+            .say(Parameters(SayParams {
+                message: "hello".into(),
+                voice: Some("bogus_voice".into()),
+                speed: 1.0,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("bogus_voice"));
+
+        let err = server
+            .enqueue_say(Parameters(EnqueueSayParams {
+                message: "hello".into(),
+                voice: Some("999".into()),
+                speed: 1.0,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("999"));
+
+        // Nothing should have been queued.
+        let status = server
+            .tts_queue_status(Parameters(TtsQueueStatusParams {}))
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(first_text(&status)).unwrap();
+        assert_eq!(parsed["pending_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn say_and_enqueue_say_reject_invalid_speed_synchronously() {
+        let (server, _tmp) = stub_server();
+
+        for bad_speed in [0.0, -0.5, 4.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = server
+                .say(Parameters(SayParams {
+                    message: "hello".into(),
+                    voice: Some("af_heart".into()),
+                    speed: bad_speed,
+                }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.contains("invalid speed"),
+                "expected invalid speed error for {bad_speed}, got: {}",
+                err.message
+            );
+
+            let err = server
+                .enqueue_say(Parameters(EnqueueSayParams {
+                    message: "hello".into(),
+                    voice: None,
+                    speed: bad_speed,
+                }))
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("invalid speed"));
+        }
+
+        let status = server
+            .tts_queue_status(Parameters(TtsQueueStatusParams {}))
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(first_text(&status)).unwrap();
+        assert_eq!(parsed["pending_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn converse_rejects_invalid_voice_and_speed_even_in_async_mode() {
+        let (server, _tmp) = stub_server();
+
+        let err = server
+            .converse(Parameters(ConverseParams {
+                message: "hello".into(),
+                wait_for_response: false,
+                voice: Some("unknown_voice".into()),
+                speed: 1.0,
+                silence_timeout_ms: 2500,
+                min_speech_ms: None,
+                async_mode: Some(true),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("unknown_voice"));
+
+        let err = server
+            .converse(Parameters(ConverseParams {
+                message: "hello".into(),
+                wait_for_response: false,
+                voice: None,
+                speed: 0.0,
+                silence_timeout_ms: 2500,
+                min_speech_ms: None,
+                async_mode: Some(true),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("invalid speed"));
+    }
+
+    #[tokio::test]
+    async fn basic_tool_handlers_dispatch_cleanly() {
+        let (server, _tmp) = stub_server();
+
+        // Valid say queues and returns queued ack
+        let res = server
+            .say(Parameters(SayParams {
+                message: "hello world".into(),
+                voice: Some("af_heart".into()),
+                speed: 1.2,
+            }))
+            .await
+            .unwrap();
+        let ack: serde_json::Value = serde_json::from_str(first_text(&res)).unwrap();
+        assert_eq!(ack["status"], "queued");
+        assert!(ack["speech_id"].as_str().unwrap().starts_with("say-"));
+
+        // Clear queue succeeds
+        let cleared = server
+            .tts_queue_clear(Parameters(TtsQueueClearParams {}))
+            .await
+            .unwrap();
+        let cleared_json: serde_json::Value = serde_json::from_str(first_text(&cleared)).unwrap();
+        assert_eq!(cleared_json["pending_count"], 0);
+
+        // Check inbox returns valid JSON array
+        let inbox = server
+            .check_inbox(Parameters(CheckInboxParams {}))
+            .await
+            .unwrap();
+        let inbox_json: serde_json::Value = serde_json::from_str(first_text(&inbox)).unwrap();
+        assert!(inbox_json.is_array());
+
+        // Recording status with no live recording reports active=false
+        let rec_status = server
+            .recording_status(Parameters(RecordingStatusParams { recording_id: None }))
+            .await
+            .unwrap();
+        let rec_json: serde_json::Value = serde_json::from_str(first_text(&rec_status)).unwrap();
+        assert_eq!(rec_json["active"], false);
+
+        // List recordings returns empty array
+        let list = server
+            .list_recordings(Parameters(ListRecordingsParams { limit: Some(10) }))
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_str(first_text(&list)).unwrap();
+        assert_eq!(list_json.as_array().unwrap().len(), 0);
     }
 }

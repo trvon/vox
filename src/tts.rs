@@ -60,6 +60,11 @@ pub struct TtsEngine {
 ///
 /// Also strips interior NUL bytes because sherpa-onnx builds a `CString`.
 pub fn normalize_for_speech(text: &str) -> String {
+    let text: Cow<'_, str> = if text.contains('\0') {
+        Cow::Owned(text.replace('\0', ""))
+    } else {
+        Cow::Borrowed(text)
+    };
     let mut out = String::with_capacity(text.len());
     let mut in_code_fence = false;
     let mut prev_blank = false;
@@ -132,7 +137,11 @@ fn normalize_line_for_speech(line: &str) -> String {
                 && bytes[after_bracket] == b'('
                 && let Some(close_paren) = s[after_bracket + 1..].find(')')
             {
-                unlinked.push_str(&s[i + 1..i + 1 + close_bracket]);
+                for ch in s[i + 1..i + 1 + close_bracket].chars() {
+                    if ch != '\0' && ch != '`' && ch != '*' {
+                        unlinked.push(ch);
+                    }
+                }
                 i = after_bracket + 1 + close_paren + 1;
                 continue;
             }
@@ -202,17 +211,30 @@ fn is_hex_hash_token(token: &str) -> bool {
 
 /// Apply gentle RMS loudness leveling (-16 dBFS target, soft peak limiting) and
 /// a 4 ms Hann fade-in/fade-out ramp to eliminate chunk-boundary clicks.
+///
+/// Non-finite samples (`NaN`/`Inf`) are sanitized to `0.0` before RMS/peak math.
 pub fn polish_tts_pcm(samples: &mut [f32], sample_rate: u32) {
     if samples.is_empty() {
         return;
     }
 
-    // 1. RMS loudness leveling toward -16 dBFS (~0.1585) with bounded gain.
+    // 0. Sanitize non-finite samples so NaN/Inf cannot poison RMS or output.
+    for s in samples.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+
+    // 1. RMS loudness leveling toward -16 dBFS (~0.1585) with bounded gain,
+    //    plus soft peak limiting above 0.90 to avoid harsh digital clipping.
     let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
-    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
-    if rms > 1e-4 {
-        const TARGET_RMS: f32 = 0.1585;
-        let gain = (TARGET_RMS / rms).clamp(0.5, 2.5);
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    let gain = if rms.is_finite() && rms > 1e-4 {
+        (0.1585_f64 / rms).clamp(0.5, 2.5) as f32
+    } else {
+        1.0
+    };
+    if gain != 1.0 || samples.iter().any(|s| s.abs() > 0.90) {
         for s in samples.iter_mut() {
             let scaled = *s * gain;
             // Soft peak limiter above 0.90 to avoid harsh digital clipping.
@@ -342,7 +364,10 @@ impl TtsEngine {
 
         // Warm up with the actual voice/speed we'll use (batch + streaming path)
         // so the ONNX Runtime session is hot for the first real request.
-        let gen_config = generation_config(resolve_voice_id(&config.voice)?, config.speed);
+        let gen_config = generation_config(
+            resolve_voice_id(&config.voice)?,
+            validate_speed(config.speed)?,
+        );
         let _ = tts.generate_with_config::<NoCallback>("hi", &gen_config, None);
         let (tx, _rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let _ = tts.generate_with_config(
@@ -385,7 +410,7 @@ impl TtsEngine {
         speed: Option<f32>,
     ) -> Result<TtsAudio> {
         let voice_name = voice.unwrap_or(&self.default_voice);
-        let speed = speed.unwrap_or(self.default_speed);
+        let speed = validate_speed(speed.unwrap_or(self.default_speed))?;
         let sid = resolve_voice_id(voice_name)?;
 
         tracing::debug!(
@@ -503,6 +528,18 @@ impl TtsEngine {
 
         drop(tx);
         Ok(self.sample_rate)
+    }
+}
+
+pub const MAX_TTS_SPEED: f32 = 4.0;
+
+pub fn validate_speed(speed: f32) -> Result<f32> {
+    if speed.is_finite() && speed > 0.0 && speed <= MAX_TTS_SPEED {
+        Ok(speed)
+    } else {
+        Err(VoiceError::Config(format!(
+            "invalid speed {speed}: expected a finite number in (0.0, {MAX_TTS_SPEED}]"
+        )))
     }
 }
 
@@ -701,6 +738,38 @@ mod tests {
     fn sanitize_text_strips_nul() {
         assert_eq!(sanitize_text("a\0b"), "ab");
         assert_eq!(sanitize_text("plain"), "plain");
+        assert_eq!(sanitize_text("[a\0b](https://example.com)"), "ab");
+    }
+
+    #[test]
+    fn polish_tts_pcm_sanitizes_nan_and_inf() {
+        let mut pcm = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.2,
+            -0.2,
+            0.2,
+            -0.2,
+            0.2,
+        ];
+        polish_tts_pcm(&mut pcm, 24_000);
+        assert!(pcm.iter().all(|s| s.is_finite() && s.abs() <= 0.98 + 1e-5));
+        assert!(pcm[0].abs() < 1e-6);
+        assert!(pcm[pcm.len() - 1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn validate_speed_accepts_valid_and_rejects_invalid() {
+        assert_eq!(validate_speed(0.5).unwrap(), 0.5);
+        assert_eq!(validate_speed(1.0).unwrap(), 1.0);
+        assert_eq!(validate_speed(4.0).unwrap(), 4.0);
+        for bad in [0.0, -1.0, 4.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                validate_speed(bad).is_err(),
+                "speed {bad} should be rejected"
+            );
+        }
     }
 
     #[test]

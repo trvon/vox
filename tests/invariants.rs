@@ -8,7 +8,7 @@
 use proptest::prelude::*;
 use vox::audio::{self, StreamingResampler};
 use vox::transcript::{self, LayoutOptions, Marker, TranscriptSegment};
-use vox::tts::split_sentences;
+use vox::tts::{normalize_for_speech, polish_tts_pcm, split_sentences};
 
 const RATES: &[u32] = &[8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000];
 
@@ -163,11 +163,87 @@ proptest! {
         audio::peak_normalize(&mut twice, thr);
         prop_assert_eq!(once, twice);
     }
+
+    #[test]
+    fn peak_normalize_handles_non_finite_and_subnormals(
+        x in prop::collection::vec(
+            prop_oneof![
+                3 => -1.0f32..1.0,
+                1 => Just(f32::NAN),
+                1 => Just(f32::INFINITY),
+                1 => Just(f32::NEG_INFINITY),
+                1 => Just(1e-40f32),
+                1 => Just(f32::MIN_POSITIVE),
+            ],
+            0..512,
+        ),
+        thr in prop_oneof![
+            3 => 0.05f32..1.0,
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(0.0f32),
+        ],
+    ) {
+        let mut y = x;
+        let peak = audio::peak_normalize(&mut y, thr);
+        prop_assert!(peak.is_finite());
+        prop_assert!(y.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn polish_tts_pcm_invariants(
+        x in prop::collection::vec(
+            prop_oneof![
+                4 => -2.0f32..2.0,
+                1 => Just(f32::NAN),
+                1 => Just(f32::INFINITY),
+                1 => Just(f32::NEG_INFINITY),
+                1 => Just(f32::MAX),
+                1 => Just(f32::MIN),
+            ],
+            0..1_024,
+        ),
+        sr in rate(),
+    ) {
+        let mut y = x;
+        polish_tts_pcm(&mut y, sr);
+        for &s in &y {
+            prop_assert!(s.is_finite(), "non-finite sample after polish_tts_pcm: {s}");
+            prop_assert!(s.abs() <= 0.98 + 1e-5, "sample exceeded soft limit: {s}");
+        }
+        // Standard rates (>= 8 kHz) have fade_len >= 2 whenever len >= 8.
+        let fade_len = ((sr as usize) * 4 / 1000).min(y.len() / 4);
+        if fade_len >= 2 {
+            prop_assert!(y[0].abs() < 1e-6, "first sample not zeroed by Hann fade: {}", y[0]);
+            let last = y[y.len() - 1];
+            prop_assert!(last.abs() < 1e-6, "last sample not zeroed by Hann fade: {last}");
+        }
+    }
 }
 
-// --- Sentence splitting -------------------------------------------------------
+// --- Sentence splitting & speech normalization -------------------------------
 
 proptest! {
+    #[test]
+    fn normalize_for_speech_never_emits_nul(
+        parts in prop::collection::vec(
+            prop_oneof![
+                "[a-zA-Z0-9 _./:#`*-]{0,16}",
+                Just("\0".to_string()),
+                Just("[a\0b](https://example.com)".to_string()),
+                Just("[\0](http://x\0y)".to_string()),
+                Just("```\0code\0```\n".to_string()),
+                Just("\n".to_string()),
+            ],
+            0..20,
+        ),
+    ) {
+        let input = parts.concat();
+        let out = normalize_for_speech(&input);
+        prop_assert!(!out.contains('\0'), "NUL leaked from {input:?} -> {out:?}");
+        prop_assert!(std::ffi::CString::new(out).is_ok());
+    }
+
     #[test]
     fn split_sentences_loses_nothing(text in "\\PC{0,300}") {
         let parts = split_sentences(&text);

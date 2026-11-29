@@ -259,3 +259,40 @@ fn config_get_escapes_user_controlled_paths_as_toml() {
         odd.to_str().unwrap()
     );
 }
+
+#[test]
+fn config_set_rejects_invalid_speed_and_voice() {
+    let tmp = tempfile::tempdir().unwrap();
+    for bad_speed in ["0", "-1.5", "4.5", "NaN", "inf"] {
+        let output = isolated_vox(&tmp, &["config", "set", "speed", bad_speed]);
+        assert!(
+            !output.status.success(),
+            "config set speed {bad_speed} should fail"
+        );
+    }
+    let output = isolated_vox(&tmp, &["config", "set", "voice", "not_a_voice"]);
+    assert!(!output.status.success());
+}
+
+#[test]
+fn config_get_with_tricky_model_dir_is_valid_toml() {
+    let tmp = tempfile::tempdir().unwrap();
+    let odd_models = tmp.path().join("mo\"dels\\dir");
+    let output = Command::new(env!("CARGO_BIN_EXE_vox"))
+        .args(["config", "get"])
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("XDG_RUNTIME_DIR", tmp.path().join("runtime"))
+        .env("VOX_LOG_FILE", tmp.path().join("logs/daemon.log"))
+        .env("VOX_MODEL_DIR", &odd_models)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let value: toml::Value = toml::from_str(&stdout).expect("config get output must be valid TOML");
+    assert_eq!(
+        value["model_dir"].as_str().unwrap(),
+        odd_models.to_str().unwrap()
+    );
+}

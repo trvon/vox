@@ -893,7 +893,7 @@ pub(crate) fn page_segments(
 
 pub struct RecordingManager {
     store: RecordingStore,
-    stt: Arc<Mutex<SttEngine>>,
+    stt: Option<Arc<Mutex<SttEngine>>>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     live_id: Mutex<Option<String>>,
 }
@@ -902,7 +902,17 @@ impl RecordingManager {
     pub fn new(root: PathBuf, stt: Arc<Mutex<SttEngine>>) -> Self {
         Self {
             store: RecordingStore::new(root),
-            stt,
+            stt: Some(stt),
+            jobs: Mutex::new(HashMap::new()),
+            live_id: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stub(root: PathBuf) -> Self {
+        Self {
+            store: RecordingStore::new(root),
+            stt: None,
             jobs: Mutex::new(HashMap::new()),
             live_id: Mutex::new(None),
         }
@@ -1062,7 +1072,10 @@ impl RecordingManager {
         let worker = {
             let job = job.clone();
             let store = self.store.clone();
-            let stt = self.stt.clone();
+            let stt = self
+                .stt
+                .clone()
+                .ok_or_else(|| "STT engine unavailable".to_string())?;
             tokio::task::spawn_blocking(move || {
                 let mut sink = SegmentSink::new(&job, &store, &stt);
                 while let Some(seg) = seg_rx.blocking_recv() {
@@ -1235,7 +1248,11 @@ impl RecordingManager {
         let mut resampler = StreamingResampler::new(source.sample_rate(), SR as u32);
         let mut buf16 = Vec::new();
         let mut last_persist = 0u64;
-        let mut sink = SegmentSink::new(job, &self.store, &self.stt);
+        let stt = self
+            .stt
+            .as_ref()
+            .ok_or_else(|| "STT engine unavailable".to_string())?;
+        let mut sink = SegmentSink::new(job, &self.store, stt);
         let mut handle = |segs: Vec<PendingSegment>| -> Result<(), String> {
             job.update(|m| m.pending_segments += segs.len() as u64);
             for s in segs {
