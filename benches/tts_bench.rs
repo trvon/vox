@@ -41,5 +41,34 @@ fn bench_voice_resolution(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_split_sentences, bench_voice_resolution);
+fn bench_speech_polish(c: &mut Criterion) {
+    let markdown = "# Mobile Sprint\n\n\
+        - [x] Ship `simeon_v1_384` -> 16ms search on [yamsmemory.ai](https://yamsmemory.ai)\n\
+        Hash: 5d084475f9a01b2c3d4e\n\n\
+        ```rust\nfn main() { println!(\"skip\"); }\n```\n\n\
+        Read https://github.com/trvon/yams for details.";
+
+    let mut group = c.benchmark_group("speech_polish");
+    group.bench_function("normalize_markdown_for_speech", |b| {
+        b.iter(|| vox::tts::normalize_for_speech(black_box(markdown)))
+    });
+    let base_pcm: Vec<f32> = (0..24_000)
+        .map(|i| 0.08 * (i as f32 * 0.05).sin())
+        .collect();
+    group.bench_function("polish_1s_24khz_pcm", |b| {
+        b.iter(|| {
+            let mut buf = base_pcm.clone();
+            vox::tts::polish_tts_pcm(black_box(&mut buf), 24_000);
+            buf
+        })
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_split_sentences,
+    bench_voice_resolution,
+    bench_speech_polish
+);
 criterion_main!(benches);

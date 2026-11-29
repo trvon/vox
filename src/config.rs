@@ -273,7 +273,16 @@ impl Config {
         if path.exists()
             && let Ok(contents) = std::fs::read_to_string(&path)
         {
-            if let Ok(file_config) = toml::from_str::<Config>(&contents) {
+            if let Ok(mut file_config) = toml::from_str::<Config>(&contents) {
+                let defaults = Self::default();
+                if let Err(e) = crate::tts::resolve_voice_id(&file_config.voice) {
+                    tracing::warn!("Invalid voice in config file: {e}; using default");
+                    file_config.voice = defaults.voice;
+                }
+                if let Err(e) = crate::tts::validate_speed(file_config.speed) {
+                    tracing::warn!("Invalid speed in config file: {e}; using default");
+                    file_config.speed = defaults.speed;
+                }
                 config = file_config;
             } else {
                 tracing::warn!("Failed to parse config file at {}", path.display());
@@ -304,12 +313,20 @@ impl Config {
             config.recordings_dir = Some(PathBuf::from(val));
         }
         if let Ok(val) = std::env::var("VOX_VOICE") {
-            config.voice = val;
+            match crate::tts::resolve_voice_id(&val) {
+                Ok(_) => config.voice = val,
+                Err(e) => tracing::warn!("Ignoring invalid VOX_VOICE: {e}"),
+            }
         }
-        if let Ok(val) = std::env::var("VOX_SPEED")
-            && let Ok(speed) = val.parse()
-        {
-            config.speed = speed;
+        if let Ok(val) = std::env::var("VOX_SPEED") {
+            match val
+                .parse::<f32>()
+                .map_err(|_| format!("invalid speed '{val}'"))
+                .and_then(|s| crate::tts::validate_speed(s).map_err(|e| e.to_string()))
+            {
+                Ok(speed) => config.speed = speed,
+                Err(e) => tracing::warn!("Ignoring invalid VOX_SPEED: {e}"),
+            }
         }
         if let Ok(val) = std::env::var("VOX_LOG_LEVEL") {
             config.log_level = val;
@@ -393,6 +410,7 @@ impl Config {
                 let v: f32 = value
                     .parse()
                     .map_err(|_| format!("Invalid speed: {value}"))?;
+                crate::tts::validate_speed(v).map_err(|e| e.to_string())?;
                 table.insert(key.to_string(), toml::Value::Float(v as f64));
             }
             "model_dir" | "recordings_dir" => {
@@ -488,17 +506,20 @@ impl Config {
         Ok(())
     }
 
-    /// Display all config values
+    /// Display all config values as valid TOML.
     pub fn display_all(&self) -> String {
+        let s = |v: &str| toml::Value::String(v.to_string()).to_string();
+        let model_dir = self.model_dir.display().to_string();
+        let recordings_dir = self.recordings_dir().display().to_string();
         format!(
-            "voice = \"{}\"\nspeed = {}\nmodel_dir = \"{}\"\nrecordings_dir = \"{}\"\nkokoro_model = \"{}\"\nstt_model = \"{}\"\nlog_level = \"{}\"\n\n[dsp]\nhpf_cutoff_hz = {}\nnoise_gate_rms = {}\nnoise_gate_window = {}\nnormalize_threshold = {}",
-            self.voice,
+            "voice = {}\nspeed = {}\nmodel_dir = {}\nrecordings_dir = {}\nkokoro_model = {}\nstt_model = {}\nlog_level = {}\n\n[dsp]\nhpf_cutoff_hz = {}\nnoise_gate_rms = {}\nnoise_gate_window = {}\nnormalize_threshold = {}",
+            s(&self.voice),
             self.speed,
-            self.model_dir.display(),
-            self.recordings_dir().display(),
-            self.kokoro_model,
-            self.stt_model,
-            self.log_level,
+            s(&model_dir),
+            s(&recordings_dir),
+            s(self.kokoro_model.as_str()),
+            s(self.stt_model.as_str()),
+            s(&self.log_level),
             self.dsp.hpf_cutoff_hz,
             self.dsp.noise_gate_rms,
             self.dsp.noise_gate_window,
@@ -788,5 +809,28 @@ mod tests {
         let reloaded = shared.read().unwrap();
         // Voice should still be valid (either from disk or default)
         assert!(!reloaded.voice.is_empty());
+    }
+
+    #[test]
+    fn display_all_escapes_tricky_paths_as_valid_toml() {
+        let config = Config {
+            model_dir: PathBuf::from("/tmp/we\"ird\\models\nline2"),
+            recordings_dir: Some(PathBuf::from("/tmp/rec\"ord\\ings\nline2")),
+            log_level: "info\"debug".to_string(),
+            ..Config::default()
+        };
+        let rendered = config.display_all();
+        let parsed: toml::Value =
+            toml::from_str(&rendered).expect("display_all must produce valid TOML");
+        assert_eq!(
+            parsed["model_dir"].as_str().unwrap(),
+            "/tmp/we\"ird\\models\nline2"
+        );
+        assert_eq!(
+            parsed["recordings_dir"].as_str().unwrap(),
+            "/tmp/rec\"ord\\ings\nline2"
+        );
+        assert_eq!(parsed["log_level"].as_str().unwrap(), "info\"debug");
+        assert_eq!(parsed["voice"].as_str().unwrap(), "af_heart");
     }
 }

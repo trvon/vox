@@ -250,12 +250,25 @@ fn play_audio_streaming_blocking(
 // --- Public DSP functions for benchmarks and testability ---
 
 /// Peak-normalize audio to 1.0 if peak amplitude is below `threshold`.
+/// Non-finite samples (`NaN`/`Inf`) are sanitized to `0.0` before peak math.
 /// Returns the peak amplitude before normalization.
 pub fn peak_normalize(samples: &mut [f32], threshold: f32) -> f32 {
-    let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-    if peak > 0.0 && peak < threshold {
+    let mut peak = 0.0f32;
+    for s in samples.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        } else {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+    if peak.is_finite() && peak > 0.0 && peak < threshold {
         let gain = 1.0 / peak;
-        samples.iter_mut().for_each(|s| *s *= gain);
+        if gain.is_finite() {
+            samples.iter_mut().for_each(|s| *s *= gain);
+        }
     }
     peak
 }

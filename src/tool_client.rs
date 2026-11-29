@@ -88,6 +88,22 @@ fn resolve_tool_url(url_override: Option<&str>) -> String {
     DEFAULT_DAEMON_URL.to_string()
 }
 
+async fn ensure_success(
+    response: reqwest::Response,
+    context: &str,
+) -> eyre::Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let detail = body.trim();
+    if detail.is_empty() {
+        eyre::bail!("{context}: daemon returned HTTP {status}");
+    }
+    eyre::bail!("{context}: daemon returned HTTP {status}: {detail}");
+}
+
 async fn initialize_session(client: &reqwest::Client, url: &str) -> eyre::Result<String> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -111,6 +127,7 @@ async fn initialize_session(client: &reqwest::Client, url: &str) -> eyre::Result
         .send()
         .await
         .wrap_err("failed to initialize daemon session")?;
+    let response = ensure_success(response, "failed to initialize daemon session").await?;
 
     let session_id = response
         .headers()
@@ -162,6 +179,11 @@ async fn call_tool_once(
         .send()
         .await
         .wrap_err("failed to call daemon tool")?;
+    let response = ensure_success(
+        response,
+        &format!("failed to call daemon tool '{tool_name}'"),
+    )
+    .await?;
     let payload = response
         .text()
         .await
@@ -191,13 +213,14 @@ async fn send_initialized_notification(
         "params": {}
     });
 
-    client
+    let response = client
         .post(url)
         .headers(headers)
         .body(body.to_string())
         .send()
         .await
         .wrap_err("failed to send initialized notification")?;
+    ensure_success(response, "failed to send initialized notification").await?;
 
     Ok(())
 }
@@ -350,6 +373,105 @@ mod tests {
         assert_eq!(
             extract_single_text_content(&result).as_deref(),
             Some("hello")
+        );
+    }
+
+    async fn spawn_mock_server(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    #[tokio::test]
+    async fn call_tool_rejects_non_2xx_on_initialize() {
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|| async {
+                (axum::http::StatusCode::FORBIDDEN, "forbidden origin")
+            }),
+        );
+        let url = spawn_mock_server(app).await;
+        let err = call_tool(Some(&url), "tts_queue_status", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("403"), "expected 403 in error, got: {err}");
+        assert!(
+            err.contains("forbidden origin"),
+            "expected body in error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_tool_rejects_non_2xx_on_initialized_notification() {
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|body: String| async move {
+                if body.contains("\"initialize\"") {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("mcp-session-id", "sess-1")],
+                        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_string(),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        [("mcp-session-id", "sess-1")],
+                        "notify failed".to_string(),
+                    )
+                }
+            }),
+        );
+        let url = spawn_mock_server(app).await;
+        let err = call_tool(Some(&url), "tts_queue_status", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("500"), "expected 500 in error, got: {err}");
+        assert!(
+            err.contains("notify failed"),
+            "expected body in error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_tool_rejects_non_2xx_on_tool_call() {
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|body: String| async move {
+                if body.contains("\"initialize\"") {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("mcp-session-id", "sess-2")],
+                        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_string(),
+                    )
+                } else if body.contains("\"notifications/initialized\"") {
+                    (
+                        axum::http::StatusCode::ACCEPTED,
+                        [("mcp-session-id", "sess-2")],
+                        String::new(),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        [("mcp-session-id", "sess-2")],
+                        "upstream error".to_string(),
+                    )
+                }
+            }),
+        );
+        let url = spawn_mock_server(app).await;
+        let err = call_tool(Some(&url), "say", serde_json::json!({"message": "hi"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("502"), "expected 502 in error, got: {err}");
+        assert!(
+            err.contains("upstream error"),
+            "expected body in error, got: {err}"
         );
     }
 }

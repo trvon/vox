@@ -55,14 +55,215 @@ pub struct TtsEngine {
     default_speed: f32,
 }
 
-/// sherpa-onnx's safe API builds a `CString` from the text and panics on an
-/// interior NUL, so strip them before handing text over.
-fn sanitize_text(text: &str) -> Cow<'_, str> {
-    if text.contains('\0') {
-        Cow::Owned(text.replace('\0', " "))
+/// Normalize Markdown, code blocks, URLs, hex hashes, and technical symbols into
+/// clean spoken prose before handing text to Kokoro / espeak-ng.
+///
+/// Also strips interior NUL bytes because sherpa-onnx builds a `CString`.
+pub fn normalize_for_speech(text: &str) -> String {
+    let text: Cow<'_, str> = if text.contains('\0') {
+        Cow::Owned(text.replace('\0', ""))
     } else {
         Cow::Borrowed(text)
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut in_code_fence = false;
+    let mut prev_blank = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            if !in_code_fence {
+                in_code_fence = true;
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str("Code block.");
+            } else {
+                in_code_fence = false;
+            }
+            prev_blank = false;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !prev_blank && !out.is_empty() {
+                if !out.ends_with(['.', '!', '?']) {
+                    out.push('.');
+                }
+                out.push_str("\n\n");
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        let cleaned = normalize_line_for_speech(trimmed);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with([' ', '\n']) {
+            out.push(' ');
+        }
+        out.push_str(&cleaned);
     }
+
+    out.trim().to_string()
+}
+
+fn normalize_line_for_speech(line: &str) -> String {
+    // Strip heading prefixes, blockquotes, and Markdown task checkboxes.
+    let mut s = line.trim_start_matches(['#', '>', ' ', '\t']);
+    for prefix in [
+        "- [x] ", "- [X] ", "- [ ] ", "* [x] ", "* [X] ", "* [ ] ", "- ", "* ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+
+    // Replace Markdown links `[label](url)` with `label`.
+    let mut unlinked = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(close_bracket) = s[i + 1..].find(']')
+        {
+            let after_bracket = i + 1 + close_bracket + 1;
+            if after_bracket < bytes.len()
+                && bytes[after_bracket] == b'('
+                && let Some(close_paren) = s[after_bracket + 1..].find(')')
+            {
+                for ch in s[i + 1..i + 1 + close_bracket].chars() {
+                    if ch != '\0' && ch != '`' && ch != '*' {
+                        unlinked.push(ch);
+                    }
+                }
+                i = after_bracket + 1 + close_paren + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        if ch != '\0' && ch != '`' && ch != '*' {
+            unlinked.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+
+    // Replace common technical operators & normalize per-token URLs, hex hashes, snake_case.
+    let replaced = unlinked
+        .replace("->", " to ")
+        .replace("=>", " to ")
+        .replace(">=", " at least ")
+        .replace("<=", " at most ");
+
+    let mut tokens_out = String::with_capacity(replaced.len());
+    for token in replaced.split_whitespace() {
+        if !tokens_out.is_empty() {
+            tokens_out.push(' ');
+        }
+        if let Some(rest) = token
+            .strip_prefix("https://")
+            .or_else(|| token.strip_prefix("http://"))
+        {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if !host.is_empty() {
+                tokens_out.push_str("link to ");
+                tokens_out.push_str(host);
+            } else {
+                tokens_out.push_str("link");
+            }
+        } else if is_hex_hash_token(token) {
+            tokens_out.push_str("hash");
+        } else if token.contains('_')
+            && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            tokens_out.push_str(&token.replace('_', " "));
+        } else {
+            tokens_out.push_str(token);
+        }
+    }
+
+    tokens_out
+}
+
+fn is_hex_hash_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if trimmed.len() < 12 {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_alpha = false;
+    for b in trimmed.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if (b'a'..=b'f').contains(&b) || (b'A'..=b'F').contains(&b) {
+            has_alpha = true;
+        } else {
+            return false;
+        }
+    }
+    has_digit && has_alpha
+}
+
+/// Apply gentle RMS loudness leveling (-16 dBFS target, soft peak limiting) and
+/// a 4 ms Hann fade-in/fade-out ramp to eliminate chunk-boundary clicks.
+///
+/// Non-finite samples (`NaN`/`Inf`) are sanitized to `0.0` before RMS/peak math.
+pub fn polish_tts_pcm(samples: &mut [f32], sample_rate: u32) {
+    if samples.is_empty() {
+        return;
+    }
+
+    // 0. Sanitize non-finite samples so NaN/Inf cannot poison RMS or output.
+    for s in samples.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+
+    // 1. RMS loudness leveling toward -16 dBFS (~0.1585) with bounded gain,
+    //    plus soft peak limiting above 0.90 to avoid harsh digital clipping.
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    let gain = if rms.is_finite() && rms > 1e-4 {
+        (0.1585_f64 / rms).clamp(0.5, 2.5) as f32
+    } else {
+        1.0
+    };
+    if gain != 1.0 || samples.iter().any(|s| s.abs() > 0.90) {
+        for s in samples.iter_mut() {
+            let scaled = *s * gain;
+            // Soft peak limiter above 0.90 to avoid harsh digital clipping.
+            *s = if scaled.abs() <= 0.90 {
+                scaled
+            } else {
+                scaled.signum() * (0.90 + 0.08 * ((scaled.abs() - 0.90) / 0.10).tanh())
+            };
+        }
+    }
+
+    // 2. 4 ms Hann fade-in / fade-out at chunk boundaries.
+    let fade_len = ((sample_rate as usize) * 4 / 1000).min(samples.len() / 4);
+    if fade_len >= 2 {
+        let denom = (fade_len - 1) as f32;
+        let n = samples.len();
+        for i in 0..fade_len {
+            let phase = std::f32::consts::PI * (i as f32) / denom;
+            let w = 0.5 * (1.0 - phase.cos());
+            samples[i] *= w;
+            samples[n - 1 - i] *= w;
+        }
+    }
+}
+
+/// sherpa-onnx's safe API builds a `CString` from the text and panics on an
+/// interior NUL, so normalize and strip NULs before handing text over.
+fn sanitize_text(text: &str) -> Cow<'_, str> {
+    Cow::Owned(normalize_for_speech(text))
 }
 
 fn generation_config(sid: i32, speed: f32) -> GenerationConfig {
@@ -78,11 +279,13 @@ fn generation_config(sid: i32, speed: f32) -> GenerationConfig {
 /// Forward one synthesized chunk to the consumer.
 /// Returns `true` to continue synthesis, `false` to stop (receiver dropped).
 /// (sherpa-onnx maps this to the C convention 1 = continue, 0 = stop.)
-pub(crate) fn forward_chunk(tx: &Sender<Vec<f32>>, samples: &[f32]) -> bool {
+pub(crate) fn forward_chunk(tx: &Sender<Vec<f32>>, samples: &[f32], sample_rate: u32) -> bool {
     if samples.is_empty() {
         return true; // continue, just skip empty chunk
     }
-    tx.send(samples.to_vec()).is_ok()
+    let mut polished = samples.to_vec();
+    polish_tts_pcm(&mut polished, sample_rate);
+    tx.send(polished).is_ok()
 }
 
 type NoCallback = fn(&[f32], f32) -> bool;
@@ -149,7 +352,7 @@ impl TtsEngine {
                 ..Default::default()
             },
             rule_fsts: None,
-            max_num_sentences: 1,
+            max_num_sentences: 2,
             rule_fars: None,
             silence_scale: 1.0,
         };
@@ -161,13 +364,16 @@ impl TtsEngine {
 
         // Warm up with the actual voice/speed we'll use (batch + streaming path)
         // so the ONNX Runtime session is hot for the first real request.
-        let gen_config = generation_config(resolve_voice_id(&config.voice)?, config.speed);
+        let gen_config = generation_config(
+            resolve_voice_id(&config.voice)?,
+            validate_speed(config.speed)?,
+        );
         let _ = tts.generate_with_config::<NoCallback>("hi", &gen_config, None);
         let (tx, _rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let _ = tts.generate_with_config(
             "hi",
             &gen_config,
-            Some(move |samples: &[f32], _progress: f32| forward_chunk(&tx, samples)),
+            Some(move |samples: &[f32], _progress: f32| forward_chunk(&tx, samples, sample_rate)),
         );
 
         tracing::debug!(
@@ -204,7 +410,7 @@ impl TtsEngine {
         speed: Option<f32>,
     ) -> Result<TtsAudio> {
         let voice_name = voice.unwrap_or(&self.default_voice);
-        let speed = speed.unwrap_or(self.default_speed);
+        let speed = validate_speed(speed.unwrap_or(self.default_speed))?;
         let sid = resolve_voice_id(voice_name)?;
 
         tracing::debug!(
@@ -226,9 +432,13 @@ impl TtsEngine {
             return Err(VoiceError::Tts("No audio samples generated".to_string()));
         }
 
+        let mut pcm = samples.to_vec();
+        let sr = audio.sample_rate() as u32;
+        polish_tts_pcm(&mut pcm, sr);
+
         Ok(TtsAudio {
-            samples: samples.to_vec(),
-            sample_rate: audio.sample_rate() as u32,
+            samples: pcm,
+            sample_rate: sr,
         })
     }
 
@@ -261,11 +471,12 @@ impl TtsEngine {
         // The returned full-utterance buffer is dropped immediately; chunks were
         // already delivered through `tx`. The closure (and `tx`) is dropped when
         // generation returns, which signals end-of-stream to the receiver.
+        let sample_rate = self.sample_rate;
         let _ = self.tts.generate_with_config(
             &text,
             &generation_config(sid, speed),
             Some(move |samples: &[f32], _progress: f32| {
-                let ok = forward_chunk(&tx, samples);
+                let ok = forward_chunk(&tx, samples, sample_rate);
                 if !ok {
                     alive_cb.store(false, Ordering::Relaxed);
                 }
@@ -317,6 +528,18 @@ impl TtsEngine {
 
         drop(tx);
         Ok(self.sample_rate)
+    }
+}
+
+pub const MAX_TTS_SPEED: f32 = 4.0;
+
+pub fn validate_speed(speed: f32) -> Result<f32> {
+    if speed.is_finite() && speed > 0.0 && speed <= MAX_TTS_SPEED {
+        Ok(speed)
+    } else {
+        Err(VoiceError::Config(format!(
+            "invalid speed {speed}: expected a finite number in (0.0, {MAX_TTS_SPEED}]"
+        )))
     }
 }
 
@@ -491,30 +714,91 @@ mod tests {
     fn forward_chunk_sends_chunks() {
         let (tx, rx) = std::sync::mpsc::channel();
         let samples: Vec<f32> = vec![0.1, 0.2, 0.3, 0.4];
-        assert!(forward_chunk(&tx, &samples));
+        assert!(forward_chunk(&tx, &samples, 24_000));
         let received: Vec<f32> = rx.recv().unwrap();
-        assert_eq!(received, samples);
+        assert_eq!(received.len(), samples.len());
     }
 
     #[test]
     fn forward_chunk_stops_when_receiver_dropped() {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         drop(rx);
-        assert!(!forward_chunk(&tx, &[0.1])); // should signal stop
+        assert!(!forward_chunk(&tx, &[0.1], 24_000)); // should signal stop
     }
 
     #[test]
     fn forward_chunk_skips_empty() {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
-        assert!(forward_chunk(&tx, &[])); // continue, just skip
+        assert!(forward_chunk(&tx, &[], 24_000)); // continue, just skip
         drop(tx);
         assert!(rx.recv().is_err(), "empty chunk must not be forwarded");
     }
 
     #[test]
     fn sanitize_text_strips_nul() {
-        assert_eq!(sanitize_text("a\0b"), "a b");
-        assert!(matches!(sanitize_text("plain"), Cow::Borrowed("plain")));
+        assert_eq!(sanitize_text("a\0b"), "ab");
+        assert_eq!(sanitize_text("plain"), "plain");
+        assert_eq!(sanitize_text("[a\0b](https://example.com)"), "ab");
+    }
+
+    #[test]
+    fn polish_tts_pcm_sanitizes_nan_and_inf() {
+        let mut pcm = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.2,
+            -0.2,
+            0.2,
+            -0.2,
+            0.2,
+        ];
+        polish_tts_pcm(&mut pcm, 24_000);
+        assert!(pcm.iter().all(|s| s.is_finite() && s.abs() <= 0.98 + 1e-5));
+        assert!(pcm[0].abs() < 1e-6);
+        assert!(pcm[pcm.len() - 1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn validate_speed_accepts_valid_and_rejects_invalid() {
+        assert_eq!(validate_speed(0.5).unwrap(), 0.5);
+        assert_eq!(validate_speed(1.0).unwrap(), 1.0);
+        assert_eq!(validate_speed(4.0).unwrap(), 4.0);
+        for bad in [0.0, -1.0, 4.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                validate_speed(bad).is_err(),
+                "speed {bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_for_speech_cleans_markdown_code_urls_and_hashes() {
+        let md = "# Sprint Notes\n\n\
+            - [x] Ship `simeon_v1_384` -> 16ms on [YAMS](https://yamsmemory.ai)\n\
+            Commit 5d084475f9a01b2c3d4e\n\
+            ```rust\nfn hidden() {}\n```\n\
+            See https://github.com/trvon/yams";
+        let spoken = normalize_for_speech(md);
+        assert!(!spoken.contains("```"));
+        assert!(!spoken.contains("fn hidden"));
+        assert!(spoken.contains("Code block."));
+        assert!(spoken.contains("simeon v1 384"));
+        assert!(spoken.contains("YAMS"));
+        assert!(spoken.contains("link to github.com"));
+        assert!(spoken.contains("hash"));
+        assert!(!spoken.contains("5d084475f9a01b2c3d4e"));
+    }
+
+    #[test]
+    fn polish_tts_pcm_applies_hann_fade_and_bounds_peaks() {
+        let mut pcm: Vec<f32> = vec![0.05; 1024];
+        polish_tts_pcm(&mut pcm, 24_000);
+        // Edge samples faded to 0 to eliminate boundary clicks
+        assert!(pcm[0].abs() < 1e-6);
+        assert!(pcm[pcm.len() - 1].abs() < 1e-6);
+        // Interior leveled upward toward target RMS without clipping
+        assert!(pcm[512] > 0.08 && pcm[512] <= 0.98);
     }
 
     #[test]

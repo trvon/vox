@@ -199,10 +199,10 @@ type BackgroundTask = tokio::task::JoinHandle<std::result::Result<(), String>>;
 
 #[derive(Clone)]
 pub(crate) struct VoiceRuntime {
-    tts: Arc<Mutex<TtsEngine>>,
+    tts: Option<Arc<Mutex<TtsEngine>>>,
     tts_swap_lock: Arc<TokioMutex<()>>,
     tts_playback_lock: Arc<TokioMutex<()>>,
-    stt: Arc<Mutex<SttEngine>>,
+    stt: Option<Arc<Mutex<SttEngine>>>,
     stt_swap_lock: Arc<TokioMutex<()>>,
     config: SharedConfig,
     inbox: Arc<Mutex<Vec<InboxMessage>>>,
@@ -230,10 +230,10 @@ impl VoiceRuntime {
             .unwrap_or_else(|_| crate::config::Config::default().recordings_dir());
         Self {
             recordings: Arc::new(RecordingManager::new(recordings_root, stt.clone())),
-            tts,
+            tts: Some(tts),
             tts_swap_lock: Arc::new(TokioMutex::new(())),
             tts_playback_lock: Arc::new(TokioMutex::new(())),
-            stt,
+            stt: Some(stt),
             stt_swap_lock: Arc::new(TokioMutex::new(())),
             config,
             inbox: Arc::new(Mutex::new(Vec::new())),
@@ -243,6 +243,41 @@ impl VoiceRuntime {
             tts_current: Arc::new(TokioMutex::new(None)),
             tts_worker_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stub(config: SharedConfig) -> Self {
+        let recordings_root = config
+            .read()
+            .map(|c| c.recordings_dir())
+            .unwrap_or_else(|_| crate::config::Config::default().recordings_dir());
+        Self {
+            recordings: Arc::new(RecordingManager::stub(recordings_root)),
+            tts: None,
+            tts_swap_lock: Arc::new(TokioMutex::new(())),
+            tts_playback_lock: Arc::new(TokioMutex::new(())),
+            stt: None,
+            stt_swap_lock: Arc::new(TokioMutex::new(())),
+            config,
+            inbox: Arc::new(Mutex::new(Vec::new())),
+            bg_task: Arc::new(TokioMutex::new(None)),
+            bg_active: Arc::new(AtomicBool::new(false)),
+            tts_queue: Arc::new(TokioMutex::new(VecDeque::new())),
+            tts_current: Arc::new(TokioMutex::new(None)),
+            tts_worker_active: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn tts_engine(&self) -> std::result::Result<Arc<Mutex<TtsEngine>>, String> {
+        self.tts
+            .clone()
+            .ok_or_else(|| "TTS engine unavailable".to_string())
+    }
+
+    fn stt_engine(&self) -> std::result::Result<Arc<Mutex<SttEngine>>, String> {
+        self.stt
+            .clone()
+            .ok_or_else(|| "STT engine unavailable".to_string())
     }
 
     pub(crate) fn config_snapshot(&self) -> std::result::Result<Config, String> {
@@ -328,7 +363,7 @@ impl VoiceRuntime {
         let selected_voice = voice.unwrap_or(&config.voice).to_string();
         let selected_speed = speed.unwrap_or(config.speed);
 
-        let tts = self.tts.clone();
+        let tts = self.tts_engine()?;
         let text = text.to_string();
 
         let (std_tx, std_rx) = std::sync::mpsc::channel::<Vec<f32>>();
@@ -606,7 +641,7 @@ impl VoiceRuntime {
             "Transcribing captured speech"
         );
 
-        let stt = self.stt.clone();
+        let stt = self.stt_engine()?;
         let text: String = tokio::task::spawn_blocking(move || {
             let mut stt = stt.lock().map_err(|e| format!("STT lock poisoned: {e}"))?;
             stt.transcribe(16000, &all_speech_samples)
@@ -687,7 +722,7 @@ impl VoiceRuntime {
         threshold: f32,
     ) -> std::result::Result<(), String> {
         audio::peak_normalize(&mut samples, threshold);
-        let stt = self.stt.clone();
+        let stt = self.stt_engine()?;
         let text = tokio::task::spawn_blocking(move || {
             stt.lock()
                 .map_err(|e| format!("STT lock: {e}"))?
@@ -830,9 +865,11 @@ impl VoiceRuntime {
     async fn ensure_stt_model_synced(&self) -> std::result::Result<(), String> {
         let _guard = self.stt_swap_lock.lock().await;
         let config = self.config_snapshot()?;
-        let stt = self.stt.clone();
+        let stt = self.stt_engine()?;
+        let stt_for_check = stt.clone();
         let matches = tokio::task::spawn_blocking(move || {
-            stt.lock()
+            stt_for_check
+                .lock()
                 .map_err(|e| format!("STT lock: {e}"))
                 .map(|s| s.matches_config(&config))
         })
@@ -844,7 +881,6 @@ impl VoiceRuntime {
                 .await
                 .map_err(|e| format!("STT load task: {e}"))?
                 .map_err(|e| format!("STT reload: {e}"))?;
-            let stt = self.stt.clone();
             tokio::task::spawn_blocking(move || {
                 *stt.lock().map_err(|e| format!("STT lock: {e}"))? = replacement;
                 Ok::<_, String>(())
@@ -858,9 +894,10 @@ impl VoiceRuntime {
     async fn ensure_tts_model_synced(&self) -> std::result::Result<(), String> {
         let config = self.config_snapshot()?;
         let desired_model = config.kokoro_model;
+        let tts_engine = self.tts_engine()?;
 
         let current_model = {
-            let tts = self.tts.lock().map_err(|e| format!("TTS lock: {e}"))?;
+            let tts = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
             tts.kokoro_model()
         };
         if current_model == desired_model {
@@ -870,7 +907,7 @@ impl VoiceRuntime {
         let _guard = self.tts_swap_lock.lock().await;
 
         let current_model = {
-            let tts = self.tts.lock().map_err(|e| format!("TTS lock: {e}"))?;
+            let tts = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
             tts.kokoro_model()
         };
         if current_model == desired_model {
@@ -893,7 +930,7 @@ impl VoiceRuntime {
             .map_err(|e| format!("TTS init task failed: {e}"))?
             .map_err(|e| format!("TTS init failed: {e}"))?;
 
-        let mut tts = self.tts.lock().map_err(|e| format!("TTS lock: {e}"))?;
+        let mut tts = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
         *tts = new_tts;
 
         tracing::info!(model = %desired_model, "Kokoro model swap complete");
