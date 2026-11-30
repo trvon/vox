@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/trvon/vox/compare/v0.3.1...v0.4.0) (2026-11-30)
+
+
+### Features
+
+* **tts:** speech-text normalization, PCM loudness/fade polish, and Criterion benchmark ([#15](https://github.com/trvon/vox/issues/15)) ([c6026da](https://github.com/trvon/vox/commit/c6026da34cda41af84f7d656d5f8532395fcc94e))
+
+
+### Performance Improvements
+
+* lazy-load voice engines and unload when idle ([#17](https://github.com/trvon/vox/issues/17)) ([374c420](https://github.com/trvon/vox/commit/374c420f77a81dcc4b772317b7285e75802a8438))
+
 ## [0.3.1](https://github.com/trvon/vox/compare/v0.3.0...v0.3.1) (2026-11-01)
 
 
