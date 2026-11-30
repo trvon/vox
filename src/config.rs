@@ -185,6 +185,9 @@ pub struct Config {
     /// Where long-form recordings and file transcriptions are stored.
     /// Defaults to `$XDG_DATA_HOME/vox/recordings`.
     pub recordings_dir: Option<PathBuf>,
+    /// Seconds of inactivity before unloading idle TTS/STT engines to reclaim RAM.
+    /// Set to `0` to keep loaded engines resident indefinitely.
+    pub idle_unload_secs: u64,
     pub dsp: DspConfig,
 }
 
@@ -199,6 +202,7 @@ impl Default for Config {
             log_level: "info".to_string(),
             tts_num_threads: None,
             recordings_dir: None,
+            idle_unload_secs: 300,
             dsp: DspConfig::default(),
         }
     }
@@ -243,6 +247,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "kokoro_model",
     "stt_model",
     "log_level",
+    "idle_unload_secs",
     "dsp.hpf_cutoff_hz",
     "dsp.noise_gate_rms",
     "dsp.noise_gate_window",
@@ -336,6 +341,11 @@ impl Config {
         {
             config.tts_num_threads = Some(threads);
         }
+        if let Ok(val) = std::env::var("VOX_IDLE_UNLOAD_SECS")
+            && let Ok(secs) = val.parse()
+        {
+            config.idle_unload_secs = secs;
+        }
 
         // DSP env overrides
         if let Ok(val) = std::env::var("VOX_DSP_HPF_CUTOFF_HZ")
@@ -377,6 +387,7 @@ impl Config {
             "stt_model" => Some(self.stt_model.to_string()),
             "log_level" => Some(self.log_level.clone()),
             "recordings_dir" => Some(self.recordings_dir().to_string_lossy().to_string()),
+            "idle_unload_secs" => Some(self.idle_unload_secs.to_string()),
             "dsp.hpf_cutoff_hz" => Some(self.dsp.hpf_cutoff_hz.to_string()),
             "dsp.noise_gate_rms" => Some(self.dsp.noise_gate_rms.to_string()),
             "dsp.noise_gate_window" => Some(self.dsp.noise_gate_window.to_string()),
@@ -426,6 +437,14 @@ impl Config {
             }
             "log_level" => {
                 table.insert(key.to_string(), toml::Value::String(value.to_string()));
+            }
+            "idle_unload_secs" => {
+                let v: i64 = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid idle_unload_secs: {value}"))?
+                    .try_into()
+                    .map_err(|_| format!("Invalid idle_unload_secs: {value}"))?;
+                table.insert(key.to_string(), toml::Value::Integer(v));
             }
             k if k.starts_with("dsp.") => {
                 let dsp_table = table
@@ -512,7 +531,7 @@ impl Config {
         let model_dir = self.model_dir.display().to_string();
         let recordings_dir = self.recordings_dir().display().to_string();
         format!(
-            "voice = {}\nspeed = {}\nmodel_dir = {}\nrecordings_dir = {}\nkokoro_model = {}\nstt_model = {}\nlog_level = {}\n\n[dsp]\nhpf_cutoff_hz = {}\nnoise_gate_rms = {}\nnoise_gate_window = {}\nnormalize_threshold = {}",
+            "voice = {}\nspeed = {}\nmodel_dir = {}\nrecordings_dir = {}\nkokoro_model = {}\nstt_model = {}\nlog_level = {}\nidle_unload_secs = {}\n\n[dsp]\nhpf_cutoff_hz = {}\nnoise_gate_rms = {}\nnoise_gate_window = {}\nnormalize_threshold = {}",
             s(&self.voice),
             self.speed,
             s(&model_dir),
@@ -520,6 +539,7 @@ impl Config {
             s(self.kokoro_model.as_str()),
             s(self.stt_model.as_str()),
             s(&self.log_level),
+            self.idle_unload_secs,
             self.dsp.hpf_cutoff_hz,
             self.dsp.noise_gate_rms,
             self.dsp.noise_gate_window,

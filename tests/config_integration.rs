@@ -230,6 +230,7 @@ fn shared_config_reload_updates_running_snapshot() {
 fn display_all_includes_dsp_section() {
     let config = Config::default();
     let output = config.display_all();
+    assert!(output.contains("idle_unload_secs = 300"));
     assert!(output.contains("[dsp]"));
     assert!(output.contains("hpf_cutoff_hz = 200"));
     assert!(output.contains("noise_gate_rms = 0.01"));
@@ -295,4 +296,14 @@ fn config_get_with_tricky_model_dir_is_valid_toml() {
         value["model_dir"].as_str().unwrap(),
         odd_models.to_str().unwrap()
     );
+}
+
+#[test]
+fn config_idle_unload_secs_roundtrips() {
+    let config: Config = toml::from_str("idle_unload_secs = 60").unwrap();
+    assert_eq!(config.idle_unload_secs, 60);
+    assert_eq!(config.get_value("idle_unload_secs").as_deref(), Some("60"));
+
+    let disabled: Config = toml::from_str("idle_unload_secs = 0").unwrap();
+    assert_eq!(disabled.idle_unload_secs, 0);
 }

@@ -705,12 +705,12 @@ async fn dispatch_segments(
 struct SegmentSink<'a> {
     job: &'a Job,
     store: &'a RecordingStore,
-    stt: &'a Mutex<SttEngine>,
+    stt: &'a Mutex<Option<SttEngine>>,
     merger: BoundaryMerger,
 }
 
 impl<'a> SegmentSink<'a> {
-    fn new(job: &'a Job, store: &'a RecordingStore, stt: &'a Mutex<SttEngine>) -> Self {
+    fn new(job: &'a Job, store: &'a RecordingStore, stt: &'a Mutex<Option<SttEngine>>) -> Self {
         Self {
             job,
             store,
@@ -751,8 +751,12 @@ impl<'a> SegmentSink<'a> {
             .stt
             .lock()
             .map_err(|e| format!("STT lock poisoned: {e}"))
-            .and_then(|mut s| {
-                s.transcribe_timed(SR as u32, &samples)
+            .and_then(|mut guard| {
+                let engine = guard
+                    .as_mut()
+                    .ok_or_else(|| "STT engine is not loaded".to_string())?;
+                engine
+                    .transcribe_timed(SR as u32, &samples)
                     .map_err(|e| e.to_string())
             });
         let compute_ms = t0.elapsed().as_millis() as u64;
@@ -893,13 +897,13 @@ pub(crate) fn page_segments(
 
 pub struct RecordingManager {
     store: RecordingStore,
-    stt: Option<Arc<Mutex<SttEngine>>>,
+    stt: Option<Arc<Mutex<Option<SttEngine>>>>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     live_id: Mutex<Option<String>>,
 }
 
 impl RecordingManager {
-    pub fn new(root: PathBuf, stt: Arc<Mutex<SttEngine>>) -> Self {
+    pub fn new(root: PathBuf, stt: Arc<Mutex<Option<SttEngine>>>) -> Self {
         Self {
             store: RecordingStore::new(root),
             stt: Some(stt),
@@ -916,6 +920,14 @@ impl RecordingManager {
             jobs: Mutex::new(HashMap::new()),
             live_id: Mutex::new(None),
         }
+    }
+
+    /// True while any live recording or file transcription job is non-terminal.
+    pub fn has_active_jobs(&self) -> bool {
+        self.jobs
+            .lock()
+            .map(|jobs| jobs.values().any(|j| !j.snapshot().status.is_terminal()))
+            .unwrap_or(false)
     }
 
     fn job(&self, id: &str) -> Option<Arc<Job>> {
