@@ -273,15 +273,19 @@ pub struct VoiceMcpServer {
 }
 
 impl VoiceMcpServer {
-    /// Create a new server with owned engines (wraps in Arc<Mutex<_>>).
+    /// Create a new server with owned engines (wraps in Arc<Mutex<Option<_>>>).
     pub fn new(tts: TtsEngine, stt: SttEngine, config: SharedConfig) -> Self {
-        Self::with_shared(Arc::new(Mutex::new(tts)), Arc::new(Mutex::new(stt)), config)
+        Self::with_shared(
+            Arc::new(Mutex::new(Some(tts))),
+            Arc::new(Mutex::new(Some(stt))),
+            config,
+        )
     }
 
-    /// Create a new server with pre-shared engines (for daemon mode).
+    /// Create a new server with pre-shared engine slots (for daemon mode).
     pub fn with_shared(
-        tts: Arc<std::sync::Mutex<TtsEngine>>,
-        stt: Arc<std::sync::Mutex<SttEngine>>,
+        tts: Arc<std::sync::Mutex<Option<TtsEngine>>>,
+        stt: Arc<std::sync::Mutex<Option<SttEngine>>>,
         config: SharedConfig,
     ) -> Self {
         Self::from_runtime(VoiceRuntime::with_shared(tts, stt, config))

@@ -121,11 +121,20 @@ fn main() -> eyre::Result<()> {
         return Ok(());
     }
 
-    // Build the async runtime for the actual work
+    // Bound Tokio async worker threads: HTTP/MCP and audio channels need far fewer
+    // workers than all logical cores, avoiding 16+ idle threads and extra glibc arenas.
+    let workers = daemon_worker_threads();
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .build()?
         .block_on(async_main(cli))
+}
+
+fn daemon_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2)
 }
 
 async fn async_main(cli: Cli) -> eyre::Result<()> {
@@ -251,16 +260,14 @@ async fn async_main(cli: Cli) -> eyre::Result<()> {
                 }
 
                 ensure_models(&config).await?;
-                let (tts, stt) = init_engines(&config).await?;
-                daemon::start(tts, stt, config, port).await?;
+                daemon::start(config, port).await?;
             }
             DaemonAction::Restart { port, .. } => {
                 // Aborts when the old daemon survives SIGTERM; nothing to stop is fine.
                 daemon::stop_daemon_if_running()?;
                 let port = daemon::resolve_port(port);
                 ensure_models(&config).await?;
-                let (tts, stt) = init_engines(&config).await?;
-                daemon::start(tts, stt, config, port).await?;
+                daemon::start(config, port).await?;
             }
             DaemonAction::Stop => {
                 daemon::stop_daemon()?;
@@ -275,8 +282,7 @@ async fn async_main(cli: Cli) -> eyre::Result<()> {
         },
         None => {
             ensure_models(&config).await?;
-            let (tts, stt) = init_engines(&config).await?;
-            run_stdio(tts, stt, config).await?;
+            run_stdio(config).await?;
         }
     }
 
@@ -424,35 +430,6 @@ async fn ensure_models(config: &Config) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Initialize TTS and STT engines in parallel (blocking work on spawn_blocking).
-async fn init_engines(config: &Config) -> eyre::Result<(tts::TtsEngine, stt::SttEngine)> {
-    eprintln!("Initializing voice engines...");
-
-    let c1 = config.clone();
-    let c2 = config.clone();
-
-    let (tts_result, stt_result) = tokio::try_join!(
-        async {
-            tokio::task::spawn_blocking(move || tts::TtsEngine::new(&c1))
-                .await
-                .map_err(|e| eyre::eyre!(e))
-        },
-        async {
-            tokio::task::spawn_blocking(move || stt::SttEngine::new(&c2))
-                .await
-                .map_err(|e| eyre::eyre!(e))
-        },
-    )?;
-
-    let tts_engine = tts_result?;
-    let stt_engine = stt_result?;
-
-    // Eagerly initialize the resampler kernel table
-    audio::init();
-
-    Ok((tts_engine, stt_engine))
-}
-
 /// `vox transcribe`: run a file job in-process and print the export.
 async fn transcribe_local(
     config: &Config,
@@ -468,7 +445,7 @@ async fn transcribe_local(
     let load_ms = t_load.elapsed().as_millis();
     let manager = std::sync::Arc::new(recording::RecordingManager::new(
         config.recordings_dir(),
-        std::sync::Arc::new(std::sync::Mutex::new(stt)),
+        std::sync::Arc::new(std::sync::Mutex::new(Some(stt))),
     ));
 
     let t0 = std::time::Instant::now();
@@ -525,15 +502,18 @@ async fn transcribe_local(
     Ok(())
 }
 
-/// Run as a stdio MCP server (default, backward-compatible).
-async fn run_stdio(tts: tts::TtsEngine, stt: stt::SttEngine, config: Config) -> eyre::Result<()> {
+/// Run as a stdio MCP server (default, backward-compatible; engines load lazily).
+async fn run_stdio(config: Config) -> eyre::Result<()> {
     eprintln!("Vox MCP server ready (stdio)");
     let config = config.into_shared();
     let _watcher = config::start_config_watcher(config.clone());
-    let runtime = runtime::VoiceRuntime::new(tts, stt, config);
+    let ct = tokio_util::sync::CancellationToken::new();
+    let runtime = runtime::VoiceRuntime::new_lazy(config);
+    let _reaper = runtime.spawn_idle_reaper(ct.child_token());
     let server = server::VoiceMcpServer::from_runtime(runtime.clone());
     let service = server.serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
+    ct.cancel();
     // The client went away; finalize any recording it left running.
     runtime.shutdown().await;
     Ok(())

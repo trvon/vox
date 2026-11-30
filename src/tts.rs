@@ -362,19 +362,9 @@ impl TtsEngine {
 
         let sample_rate = tts.sample_rate() as u32;
 
-        // Warm up with the actual voice/speed we'll use (batch + streaming path)
-        // so the ONNX Runtime session is hot for the first real request.
-        let gen_config = generation_config(
-            resolve_voice_id(&config.voice)?,
-            validate_speed(config.speed)?,
-        );
-        let _ = tts.generate_with_config::<NoCallback>("hi", &gen_config, None);
-        let (tx, _rx) = std::sync::mpsc::channel::<Vec<f32>>();
-        let _ = tts.generate_with_config(
-            "hi",
-            &gen_config,
-            Some(move |samples: &[f32], _progress: f32| forward_chunk(&tx, samples, sample_rate)),
-        );
+        // Fail closed on invalid configured defaults during engine creation.
+        resolve_voice_id(&config.voice)?;
+        validate_speed(config.speed)?;
 
         tracing::debug!(
             sample_rate,

@@ -1,10 +1,8 @@
 use crate::config::{self, Config};
-use crate::stt::SttEngine;
-use crate::tts::TtsEngine;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const DEFAULT_PORT: u16 = 3030;
 
@@ -185,15 +183,14 @@ where
     axum::Router::new().nest_service("/mcp", service)
 }
 
-/// Start the HTTP daemon.
-pub async fn start(tts: TtsEngine, stt: SttEngine, config: Config, port: u16) -> eyre::Result<()> {
-    let tts = Arc::new(Mutex::new(tts));
-    let stt = Arc::new(Mutex::new(stt));
+/// Start the HTTP daemon (engines load lazily on first request and unload after idle timeout).
+pub async fn start(config: Config, port: u16) -> eyre::Result<()> {
     let config = config.into_shared();
     let _watcher = config::start_config_watcher(config.clone());
 
     let ct = tokio_util::sync::CancellationToken::new();
-    let runtime = crate::runtime::VoiceRuntime::with_shared(tts, stt, config.clone());
+    let runtime = crate::runtime::VoiceRuntime::new_lazy(config.clone());
+    let _reaper = runtime.spawn_idle_reaper(ct.child_token());
 
     let router = build_mcp_router(
         {
@@ -331,6 +328,7 @@ mod tests {
     use std::env;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
+    use std::sync::Mutex;
 
     #[test]
     fn daemon_state_parse_valid() {

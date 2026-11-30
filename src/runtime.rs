@@ -8,10 +8,11 @@ use crate::vad::{VadOptions, VadSegment, VadSession};
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as TokioMutex;
+use tokio_util::sync::CancellationToken;
 
 static SAY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -197,12 +198,111 @@ impl BackgroundSpeech {
 
 type BackgroundTask = tokio::task::JoinHandle<std::result::Result<(), String>>;
 
+/// Release unused glibc allocator arenas back to the OS after dropping large ONNX sessions.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn reclaim_os_memory() {
+    // SAFETY: glibc's `malloc_trim(0)` is thread-safe and returns free heap pages to the OS.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn reclaim_os_memory() {}
+
+/// Tracks active leases and last-used time for a lazily loaded inference engine.
+pub(crate) struct IdleTracker {
+    active_leases: AtomicUsize,
+    last_used: Mutex<Option<Instant>>,
+}
+
+pub(crate) struct LeaseGuard {
+    tracker: Arc<IdleTracker>,
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        self.tracker.touch();
+        self.tracker.active_leases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl IdleTracker {
+    pub(crate) fn new(initially_loaded: bool) -> Self {
+        Self {
+            active_leases: AtomicUsize::new(0),
+            last_used: Mutex::new(initially_loaded.then(Instant::now)),
+        }
+    }
+
+    pub(crate) fn lease(self: &Arc<Self>) -> LeaseGuard {
+        self.active_leases.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        LeaseGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn touch(&self) {
+        self.touch_at(Instant::now());
+    }
+
+    pub(crate) fn touch_at(&self, now: Instant) {
+        if let Ok(mut guard) = self.last_used.lock() {
+            *guard = Some(now);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.last_used.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn should_unload(&self, timeout: Duration, now: Instant) -> bool {
+        if timeout.is_zero() || self.active_leases.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        self.last_used
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|last| now.saturating_duration_since(last) >= timeout)
+    }
+}
+
+/// Drop an engine out of its slot if it has been idle for at least `timeout`
+/// and holds no active leases. Returns the taken engine so the caller can drop
+/// it outside the mutex lock.
+pub(crate) fn try_unload_slot<T>(
+    slot: &Mutex<Option<T>>,
+    tracker: &IdleTracker,
+    timeout: Duration,
+    now: Instant,
+) -> Option<T> {
+    if !tracker.should_unload(timeout, now) {
+        return None;
+    }
+    let mut guard = slot.lock().ok()?;
+    // Re-check under the slot lock in case a lease started concurrently.
+    if !tracker.should_unload(timeout, now) {
+        return None;
+    }
+    let taken = guard.take();
+    if taken.is_some() {
+        tracker.clear();
+    }
+    taken
+}
+
 #[derive(Clone)]
 pub(crate) struct VoiceRuntime {
-    tts: Option<Arc<Mutex<TtsEngine>>>,
+    tts: Option<Arc<Mutex<Option<TtsEngine>>>>,
+    tts_idle: Arc<IdleTracker>,
     tts_swap_lock: Arc<TokioMutex<()>>,
     tts_playback_lock: Arc<TokioMutex<()>>,
-    stt: Option<Arc<Mutex<SttEngine>>>,
+    stt: Option<Arc<Mutex<Option<SttEngine>>>>,
+    stt_idle: Arc<IdleTracker>,
     stt_swap_lock: Arc<TokioMutex<()>>,
     config: SharedConfig,
     inbox: Arc<Mutex<Vec<InboxMessage>>>,
@@ -216,14 +316,30 @@ pub(crate) struct VoiceRuntime {
 
 impl VoiceRuntime {
     pub(crate) fn new(tts: TtsEngine, stt: SttEngine, config: SharedConfig) -> Self {
-        Self::with_shared(Arc::new(Mutex::new(tts)), Arc::new(Mutex::new(stt)), config)
+        Self::with_shared(
+            Arc::new(Mutex::new(Some(tts))),
+            Arc::new(Mutex::new(Some(stt))),
+            config,
+        )
+    }
+
+    /// Create a runtime with no engines loaded yet. Engines are initialized on
+    /// first use and unloaded after `config.idle_unload_secs` of inactivity.
+    pub(crate) fn new_lazy(config: SharedConfig) -> Self {
+        Self::with_shared(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            config,
+        )
     }
 
     pub(crate) fn with_shared(
-        tts: Arc<Mutex<TtsEngine>>,
-        stt: Arc<Mutex<SttEngine>>,
+        tts: Arc<Mutex<Option<TtsEngine>>>,
+        stt: Arc<Mutex<Option<SttEngine>>>,
         config: SharedConfig,
     ) -> Self {
+        let tts_loaded = tts.lock().map(|g| g.is_some()).unwrap_or(false);
+        let stt_loaded = stt.lock().map(|g| g.is_some()).unwrap_or(false);
         let recordings_root = config
             .read()
             .map(|c| c.recordings_dir())
@@ -231,9 +347,11 @@ impl VoiceRuntime {
         Self {
             recordings: Arc::new(RecordingManager::new(recordings_root, stt.clone())),
             tts: Some(tts),
+            tts_idle: Arc::new(IdleTracker::new(tts_loaded)),
             tts_swap_lock: Arc::new(TokioMutex::new(())),
             tts_playback_lock: Arc::new(TokioMutex::new(())),
             stt: Some(stt),
+            stt_idle: Arc::new(IdleTracker::new(stt_loaded)),
             stt_swap_lock: Arc::new(TokioMutex::new(())),
             config,
             inbox: Arc::new(Mutex::new(Vec::new())),
@@ -254,9 +372,11 @@ impl VoiceRuntime {
         Self {
             recordings: Arc::new(RecordingManager::stub(recordings_root)),
             tts: None,
+            tts_idle: Arc::new(IdleTracker::new(false)),
             tts_swap_lock: Arc::new(TokioMutex::new(())),
             tts_playback_lock: Arc::new(TokioMutex::new(())),
             stt: None,
+            stt_idle: Arc::new(IdleTracker::new(false)),
             stt_swap_lock: Arc::new(TokioMutex::new(())),
             config,
             inbox: Arc::new(Mutex::new(Vec::new())),
@@ -268,18 +388,108 @@ impl VoiceRuntime {
         }
     }
 
-    fn tts_engine(&self) -> std::result::Result<Arc<Mutex<TtsEngine>>, String> {
+    fn tts_engine(&self) -> std::result::Result<Arc<Mutex<Option<TtsEngine>>>, String> {
         self.tts
             .clone()
             .ok_or_else(|| "TTS engine unavailable".to_string())
     }
 
-    fn stt_engine(&self) -> std::result::Result<Arc<Mutex<SttEngine>>, String> {
+    fn stt_engine(&self) -> std::result::Result<Arc<Mutex<Option<SttEngine>>>, String> {
         self.stt
             .clone()
             .ok_or_else(|| "STT engine unavailable".to_string())
     }
 
+    pub(crate) fn tts_loaded(&self) -> bool {
+        self.tts
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|g| g.is_some())
+    }
+
+    pub(crate) fn stt_loaded(&self) -> bool {
+        self.stt
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|g| g.is_some())
+    }
+
+    /// Spawn a low-frequency background task that unloads idle TTS/STT engines
+    /// once they have been unused for `config.idle_unload_secs`.
+    pub(crate) fn spawn_idle_reaper(&self, ct: CancellationToken) -> tokio::task::JoinHandle<()> {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let idle_secs = runtime
+                    .config_snapshot()
+                    .map(|c| c.idle_unload_secs)
+                    .unwrap_or(300);
+                let poll_secs = if idle_secs == 0 {
+                    30
+                } else {
+                    idle_secs.clamp(5, 30)
+                };
+
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(poll_secs)) => {}
+                }
+
+                let idle_secs = runtime
+                    .config_snapshot()
+                    .map(|c| c.idle_unload_secs)
+                    .unwrap_or(300);
+                if idle_secs > 0 {
+                    runtime
+                        .reap_idle_engines(Duration::from_secs(idle_secs))
+                        .await;
+                }
+            }
+        })
+    }
+
+    /// Unload any idle engines whose inactivity exceeds `timeout`.
+    pub(crate) async fn reap_idle_engines(&self, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut unloaded_any = false;
+
+        // Keep TTS timer fresh while queued speech is active.
+        if self.tts_worker_active.load(Ordering::Acquire) {
+            self.tts_idle.touch_at(now);
+        } else if let Some(tts) = &self.tts
+            && let Ok(_swap_guard) = self.tts_swap_lock.try_lock()
+            && let Some(engine) = try_unload_slot(tts, &self.tts_idle, timeout, now)
+        {
+            drop(engine);
+            unloaded_any = true;
+            tracing::info!(
+                idle_secs = timeout.as_secs(),
+                "Unloaded idle TTS engine to reclaim memory"
+            );
+        }
+
+        // Keep STT timer fresh while background listening or recordings run.
+        if self.bg_active.load(Ordering::Acquire) || self.recordings.has_active_jobs() {
+            self.stt_idle.touch_at(now);
+        } else if let Some(stt) = &self.stt
+            && let Ok(_swap_guard) = self.stt_swap_lock.try_lock()
+            && let Some(engine) = try_unload_slot(stt, &self.stt_idle, timeout, now)
+        {
+            drop(engine);
+            unloaded_any = true;
+            tracing::info!(
+                idle_secs = timeout.as_secs(),
+                "Unloaded idle STT engine to reclaim memory"
+            );
+        }
+
+        if unloaded_any {
+            let _ = tokio::task::spawn_blocking(reclaim_os_memory).await;
+        }
+    }
     pub(crate) fn config_snapshot(&self) -> std::result::Result<Config, String> {
         self.config
             .read()
@@ -296,6 +506,7 @@ impl VoiceRuntime {
         title: Option<String>,
         save_audio: bool,
     ) -> std::result::Result<crate::recording::JobView, String> {
+        let _stt_lease = self.stt_idle.lease();
         self.ensure_stt_model_synced().await?;
         self.recordings
             .start_live(&self.config_snapshot()?, title, save_audio)
@@ -312,6 +523,7 @@ impl VoiceRuntime {
         ),
         String,
     > {
+        let _stt_lease = self.stt_idle.lease();
         self.ensure_stt_model_synced().await?;
         self.recordings
             .transcribe_file(&self.config_snapshot()?, path, title)
@@ -357,6 +569,7 @@ impl VoiceRuntime {
         speed: Option<f32>,
     ) -> std::result::Result<(), String> {
         let _playback_guard = self.tts_playback_lock.lock().await;
+        let _tts_lease = self.tts_idle.lease();
         self.ensure_tts_model_synced().await?;
 
         let config = self.config_snapshot()?;
@@ -369,8 +582,11 @@ impl VoiceRuntime {
         let (std_tx, std_rx) = std::sync::mpsc::channel::<Vec<f32>>();
 
         let sample_rate = {
-            let tts = tts.lock().map_err(|e| format!("TTS lock: {e}"))?;
-            tts.sample_rate()
+            let guard = tts.lock().map_err(|e| format!("TTS lock: {e}"))?;
+            guard
+                .as_ref()
+                .ok_or_else(|| "TTS engine not loaded".to_string())?
+                .sample_rate()
         };
 
         const SENTENCE_STREAMING_THRESHOLD: usize = 150;
@@ -385,7 +601,10 @@ impl VoiceRuntime {
         let text_len_for_log = text.len();
 
         let producer = tokio::task::spawn_blocking(move || {
-            let mut tts = tts.lock().map_err(|e| format!("TTS lock: {e}"))?;
+            let mut guard = tts.lock().map_err(|e| format!("TTS lock: {e}"))?;
+            let tts = guard
+                .as_mut()
+                .ok_or_else(|| "TTS engine not loaded".to_string())?;
             let sid = crate::tts::resolve_voice_id(&selected_voice)
                 .map_err(|e| format!("TTS failed: {e}"))?;
 
@@ -483,6 +702,7 @@ impl VoiceRuntime {
         if self.bg_active.load(Ordering::Relaxed) {
             return Err("Background listener is active. Call stop_listening first.".to_string());
         }
+        let _stt_lease = self.stt_idle.lease();
         self.ensure_stt_model_synced().await?;
         let config = self.config_snapshot()?;
 
@@ -643,7 +863,10 @@ impl VoiceRuntime {
 
         let stt = self.stt_engine()?;
         let text: String = tokio::task::spawn_blocking(move || {
-            let mut stt = stt.lock().map_err(|e| format!("STT lock poisoned: {e}"))?;
+            let mut guard = stt.lock().map_err(|e| format!("STT lock poisoned: {e}"))?;
+            let stt = guard
+                .as_mut()
+                .ok_or_else(|| "STT engine not loaded".to_string())?;
             stt.transcribe(16000, &all_speech_samples)
                 .map_err(|e| format!("STT failed: {e}"))
         })
@@ -658,6 +881,7 @@ impl VoiceRuntime {
         if task.is_some() {
             return Err("Background listener already started; call stop_listening first".into());
         }
+        let stt_lease = self.stt_idle.lease();
         self.ensure_stt_model_synced().await?;
         let config = self.config_snapshot()?;
         let mut vad = VadSession::new(&config, VadOptions::default())
@@ -671,6 +895,7 @@ impl VoiceRuntime {
         self.bg_active.store(true, Ordering::Release);
         let runtime = self.clone();
         *task = Some(tokio::spawn(async move {
+            let _stt_lease = stt_lease;
             let result = async {
                 let mut speech = BackgroundSpeech::new();
                 let silence = std::time::Duration::from_millis(1500);
@@ -724,9 +949,11 @@ impl VoiceRuntime {
         audio::peak_normalize(&mut samples, threshold);
         let stt = self.stt_engine()?;
         let text = tokio::task::spawn_blocking(move || {
-            stt.lock()
-                .map_err(|e| format!("STT lock: {e}"))?
-                .transcribe(16000, &samples)
+            let mut guard = stt.lock().map_err(|e| format!("STT lock: {e}"))?;
+            let stt = guard
+                .as_mut()
+                .ok_or_else(|| "STT engine not loaded".to_string())?;
+            stt.transcribe(16000, &samples)
                 .map_err(|e| format!("STT failed: {e}"))
         })
         .await
@@ -766,8 +993,14 @@ impl VoiceRuntime {
 
     pub(crate) async fn reload_config(&self) -> std::result::Result<String, String> {
         Config::reload_into(&self.config).map_err(|e| e.to_string())?;
-        self.ensure_tts_model_synced().await?;
-        self.ensure_stt_model_synced().await?;
+        // Only hot-swap engines that are currently resident; unloaded engines
+        // will pick up the updated config lazily on their next request.
+        if self.tts_loaded() {
+            self.ensure_tts_model_synced().await?;
+        }
+        if self.stt_loaded() {
+            self.ensure_stt_model_synced().await?;
+        }
         let config = self
             .config
             .read()
@@ -863,15 +1096,26 @@ impl VoiceRuntime {
     }
 
     async fn ensure_stt_model_synced(&self) -> std::result::Result<(), String> {
-        let _guard = self.stt_swap_lock.lock().await;
         let config = self.config_snapshot()?;
         let stt = self.stt_engine()?;
+        if stt
+            .lock()
+            .map_err(|e| format!("STT lock: {e}"))?
+            .as_ref()
+            .is_some_and(|s| s.matches_config(&config))
+        {
+            self.stt_idle.touch();
+            return Ok(());
+        }
+
+        let _guard = self.stt_swap_lock.lock().await;
+        let config = self.config_snapshot()?;
         let stt_for_check = stt.clone();
         let matches = tokio::task::spawn_blocking(move || {
             stt_for_check
                 .lock()
                 .map_err(|e| format!("STT lock: {e}"))
-                .map(|s| s.matches_config(&config))
+                .map(|g| g.as_ref().is_some_and(|s| s.matches_config(&config)))
         })
         .await
         .map_err(|e| format!("STT check task: {e}"))??;
@@ -882,12 +1126,20 @@ impl VoiceRuntime {
                 .map_err(|e| format!("STT load task: {e}"))?
                 .map_err(|e| format!("STT reload: {e}"))?;
             tokio::task::spawn_blocking(move || {
-                *stt.lock().map_err(|e| format!("STT lock: {e}"))? = replacement;
+                let prev = stt
+                    .lock()
+                    .map_err(|e| format!("STT lock: {e}"))?
+                    .replace(replacement);
+                if prev.is_some() {
+                    drop(prev);
+                    reclaim_os_memory();
+                }
                 Ok::<_, String>(())
             })
             .await
             .map_err(|e| format!("STT swap task: {e}"))??;
         }
+        self.stt_idle.touch();
         Ok(())
     }
 
@@ -897,32 +1149,43 @@ impl VoiceRuntime {
         let tts_engine = self.tts_engine()?;
 
         let current_model = {
-            let tts = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
-            tts.kokoro_model()
+            let guard = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
+            guard.as_ref().map(|t| t.kokoro_model())
         };
-        if current_model == desired_model {
+        if current_model == Some(desired_model) {
+            self.tts_idle.touch();
             return Ok(());
         }
 
         let _guard = self.tts_swap_lock.lock().await;
 
+        let config = self.config_snapshot()?;
+        let desired_model = config.kokoro_model;
         let current_model = {
-            let tts = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
-            tts.kokoro_model()
+            let guard = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
+            guard.as_ref().map(|t| t.kokoro_model())
         };
-        if current_model == desired_model {
+        if current_model == Some(desired_model) {
+            self.tts_idle.touch();
             return Ok(());
         }
 
-        tracing::info!(
-            current = %current_model,
-            target = %desired_model,
-            "Kokoro model changed in config, preparing swap"
-        );
+        if let Some(prev_model) = current_model {
+            tracing::info!(
+                current = %prev_model,
+                target = %desired_model,
+                "Kokoro model changed in config, preparing swap"
+            );
+        } else {
+            tracing::info!(model = %desired_model, "Lazy-loading TTS engine");
+        }
 
-        models::download_models_with_variant(&config, desired_model)
-            .await
-            .map_err(|e| format!("Model download failed: {e}"))?;
+        let model_file = config.kokoro_dir().join(desired_model.model_file_name());
+        if !model_file.exists() {
+            models::download_models_with_variant(&config, desired_model)
+                .await
+                .map_err(|e| format!("Model download failed: {e}"))?;
+        }
 
         let config_for_init = config.clone();
         let new_tts = tokio::task::spawn_blocking(move || TtsEngine::new(&config_for_init))
@@ -930,10 +1193,17 @@ impl VoiceRuntime {
             .map_err(|e| format!("TTS init task failed: {e}"))?
             .map_err(|e| format!("TTS init failed: {e}"))?;
 
-        let mut tts = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
-        *tts = new_tts;
+        let prev = {
+            let mut guard = tts_engine.lock().map_err(|e| format!("TTS lock: {e}"))?;
+            guard.replace(new_tts)
+        };
+        if prev.is_some() {
+            drop(prev);
+            let _ = tokio::task::spawn_blocking(reclaim_os_memory).await;
+        }
+        self.tts_idle.touch();
 
-        tracing::info!(model = %desired_model, "Kokoro model swap complete");
+        tracing::info!(model = %desired_model, "TTS engine ready");
         Ok(())
     }
 }
@@ -1084,5 +1354,80 @@ mod tests {
         assert_eq!(cleared.pending_count, 0);
         assert!(cleared.currently_speaking);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn lazy_runtime_starts_with_no_engines_loaded() {
+        let runtime = VoiceRuntime::new_lazy(Config::default().into_shared());
+        assert!(!runtime.tts_loaded());
+        assert!(!runtime.stt_loaded());
+    }
+
+    #[test]
+    fn idle_tracker_unloads_only_when_expired_and_unleased() {
+        let tracker = Arc::new(IdleTracker::new(true));
+        let slot = Mutex::new(Some("mock-engine".to_string()));
+        let t0 = Instant::now();
+        tracker.touch_at(t0);
+
+        // Zero timeout disables unloading.
+        assert!(
+            try_unload_slot(
+                &slot,
+                &tracker,
+                Duration::ZERO,
+                t0 + Duration::from_secs(999)
+            )
+            .is_none()
+        );
+
+        // Not yet expired.
+        assert!(
+            try_unload_slot(
+                &slot,
+                &tracker,
+                Duration::from_secs(300),
+                t0 + Duration::from_secs(299)
+            )
+            .is_none()
+        );
+
+        // Active lease pins the engine even past the timeout.
+        let lease = tracker.lease();
+        assert!(
+            try_unload_slot(
+                &slot,
+                &tracker,
+                Duration::from_secs(300),
+                t0 + Duration::from_secs(600)
+            )
+            .is_none()
+        );
+        drop(lease);
+
+        // Dropping the lease refreshed last_used, so unloading immediately is blocked.
+        let after_drop = Instant::now();
+        assert!(try_unload_slot(&slot, &tracker, Duration::from_secs(300), after_drop).is_none());
+
+        // Once expired with no active leases, the engine is unloaded and cleared.
+        let taken = try_unload_slot(
+            &slot,
+            &tracker,
+            Duration::from_secs(300),
+            after_drop + Duration::from_secs(301),
+        );
+        assert_eq!(taken.as_deref(), Some("mock-engine"));
+        assert!(slot.lock().unwrap().is_none());
+
+        // Subsequent reap is a no-op.
+        assert!(
+            try_unload_slot(
+                &slot,
+                &tracker,
+                Duration::from_secs(300),
+                after_drop + Duration::from_secs(900)
+            )
+            .is_none()
+        );
     }
 }
